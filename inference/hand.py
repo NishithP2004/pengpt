@@ -16,7 +16,7 @@ from scipy import ndimage
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 import pen as mini
 import pengpt as P
-from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, load_env, pick, shrink, standardize, trace_round, variants
+from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, llm_provider, load_env, pick, shrink, standardize, trace_round, variants
 
 
 def load_photo(path, side=2000):
@@ -191,14 +191,17 @@ def main():
     p.add_argument("--top_k", type=int, default=5, help="sample among the k likeliest pen moves, which keeps the spelling")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="hand")
+    p.add_argument("--provider", default=None, help="anthropic or openai (default: ANTHROPIC_API_KEY, else OPENAI_API_KEY; or PENGPT_LLM_PROVIDER)")
+    p.add_argument("--llm-model", default=None, help="vision model (or OPENAI_MODEL / ANTHROPIC_MODEL)")
     args = p.parse_args()
     t = [time.time()]
     lap = lambda: (t.append(time.time()), t[-1] - t[-2])[1]
     load_env()
-    for ok, fix in [(os.path.exists(args.photo), f"no file at {args.photo}"),
-                    (os.environ.get("ANTHROPIC_API_KEY"), "set ANTHROPIC_API_KEY (or put it in .env): Claude reads the words")]:
-        if not ok:
-            raise SystemExit(fix)
+    if not os.path.exists(args.photo):
+        raise SystemExit(f"no file at {args.photo}")
+    provider = llm_provider(args.provider)
+    if args.llm_model:
+        os.environ["OPENAI_MODEL" if provider == "openai" else "ANTHROPIC_MODEL"] = args.llm_model
     for f in ("weights.npz", "spm.model"):
         mini.fetch(f"{args.tracer}/{f}", f"inksight-{f}")
     lap()

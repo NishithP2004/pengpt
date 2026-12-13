@@ -10,7 +10,7 @@ dependencies = ["torch>=2.4", "numpy", "matplotlib", "pyarrow"]
 wandb = ["wandb"]
 dev = ["pytest", "Pillow>=10.1", "scipy"]
 words = ["transformers"]
-photo = ["Pillow>=10.1", "scipy", "scikit-image", "anthropic", "sentencepiece"]
+photo = ["Pillow>=10.1", "scipy", "scikit-image", "anthropic", "openai", "sentencepiece"]
 interp = ["umap-learn", "scipy"]
 eval = ["transformers", "Pillow>=10.1"]
 
