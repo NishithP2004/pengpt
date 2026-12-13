@@ -166,6 +166,13 @@ def ink_mask(norm, weak=0.80, strong=0.55):
     return np.isin(labels, np.unique(labels[norm < strong])) & (labels > 0)
 
 
+def unrule(mask):
+    """Drop long horizontal rulings (notebook lines) that bridge words into page-wide blobs."""
+    w = max(32, mask.shape[1] // 20)
+    lines = ndimage.binary_opening(mask, structure=np.ones((1, w)))
+    return mask & ~ndimage.binary_dilation(lines, structure=np.ones((3, 1)))
+
+
 def scale_and_pad(img, min_aspect=MIN_ASPECT):
     pad = max(0, int(min_aspect * img.height) - img.width) // 2
     if pad:

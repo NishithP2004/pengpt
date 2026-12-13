@@ -134,3 +134,15 @@ def test_hand_cli_provider_flag_sets_model(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="fetch"):
         hand.main()
     assert os.environ["OPENAI_MODEL"] == "gpt-4o-mini"
+
+
+def test_hand_cli_reports_boxing_stats_when_no_words(tmp_path, monkeypatch):
+    photo = tmp_path / "blank.png"
+    Image.new("RGB", (200, 100), "white").save(photo)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(sys, "argv", ["hand.py", str(photo), "--out", "me", "--debug"])
+    monkeypatch.setattr(hand.mini, "fetch", lambda *a, **k: None)
+    with pytest.raises(SystemExit, match=r"found 0 words.*boxing:.*components") as err:
+        hand.main()
+    assert "ruled_px" in str(err.value)
