@@ -678,7 +678,7 @@ class Transcriber:
             refused, text = r.stop_reason == "refusal", "" if r.stop_reason == "refusal" else next(b.text for b in r.content if b.type == "text")
             return text, r.usage.input_tokens, r.usage.output_tokens, refused
         r = self.client.chat.completions.create(
-            model=self.model, max_tokens=16000,
+            model=self.model, max_completion_tokens=16000,
             response_format={"type": "json_schema", "json_schema": {"name": "cells", "strict": True, "schema": SCHEMA}},
             messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
                                                    {"type": "text", "text": prompt}]}])
@@ -686,7 +686,7 @@ class Transcriber:
         refused = r.choices[0].finish_reason == "content_filter" or bool(getattr(msg, "refusal", None))
         inn = getattr(u, "prompt_tokens", None) or getattr(u, "input_tokens", 0) or 0
         out = getattr(u, "completion_tokens", None) or getattr(u, "output_tokens", 0) or 0
-        return ("" if refused else msg.content), inn, out, refused
+        return ("" if refused else (msg.content or "")), inn, out, refused
 
     def read(self, images):
         if self.spent > self.max_cost:

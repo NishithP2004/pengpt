@@ -90,6 +90,7 @@ def test_transcriber_openai_reads_cells_and_skips_anthropic(monkeypatch):
     assert t.read([Image.new("RGB", (20, 20), "white")]) == [("Hello", 9)]
     call = fake.calls[0]
     assert call["model"] == "gpt-4o-mini" and call["response_format"]["type"] == "json_schema"
+    assert call["max_completion_tokens"] == 16000 and "max_tokens" not in call and "temperature" not in call
     assert call["messages"][0]["content"][0]["type"] == "image_url"
     assert "anthropic" not in sys.modules
     fake.finish, fake.body = "content_filter", None
