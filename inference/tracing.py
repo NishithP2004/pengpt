@@ -166,6 +166,13 @@ def ink_mask(norm, weak=0.80, strong=0.55):
     return np.isin(labels, np.unique(labels[norm < strong])) & (labels > 0)
 
 
+def unrule(mask):
+    """Drop long horizontal rulings (notebook lines) that bridge words into page-wide blobs."""
+    w = max(32, mask.shape[1] // 20)
+    lines = ndimage.binary_opening(mask, structure=np.ones((1, w)))
+    return mask & ~ndimage.binary_dilation(lines, structure=np.ones((3, 1)))
+
+
 def scale_and_pad(img, min_aspect=MIN_ASPECT):
     pad = max(0, int(min_aspect * img.height) - img.width) // 2
     if pad:
@@ -588,6 +595,26 @@ def pick(job):
 
 
 MODEL, PRICE = "claude-sonnet-5-5", (2.0, 10.0)
+OPENAI_MODEL, OPENAI_PRICE = "gpt-4o", (2.5, 10.0)
+
+
+def llm_provider(name=None):
+    load_env()
+    want = (name or os.environ.get("PENGPT_LLM_PROVIDER") or "").strip().lower()
+    keys = "ANTHROPIC_API_KEY", "OPENAI_API_KEY"
+    have = {k: bool(os.environ.get(k)) for k in keys}
+    if want in ("anthropic", "openai"):
+        key = keys[want == "openai"]
+        if not have[key]:
+            raise SystemExit(f"set {key} (or put it in .env): a vision model reads the words")
+        return want
+    if want:
+        raise SystemExit("provider must be anthropic or openai (flag --provider or PENGPT_LLM_PROVIDER)")
+    if have["ANTHROPIC_API_KEY"]:
+        return "anthropic"
+    if have["OPENAI_API_KEY"]:
+        return "openai"
+    raise SystemExit("set ANTHROPIC_API_KEY or OPENAI_API_KEY (or put one in .env): a vision model reads the words")
 
 
 PER, COLS, CELL_W, CELL_H, MIN_HEIGHT = 20, 2, 520, 120, 16
@@ -624,28 +651,51 @@ def sheet(images):
 
 class Transcriber:
 
-    def __init__(self, model=MODEL, max_cost=5.0, workers=6, client=None):
+    def __init__(self, model=None, max_cost=5.0, workers=6, client=None, provider=None):
+        load_env()
+        self.provider = provider or (llm_provider() if client is None else "anthropic")
         if client is None:
-            import anthropic
-            load_env()
-            client = anthropic.Anthropic()
+            if self.provider == "anthropic":
+                import anthropic
+                client = anthropic.Anthropic()
+            else:
+                from openai import OpenAI
+                client = OpenAI()
+        if model is None:
+            model = os.environ.get("OPENAI_MODEL", OPENAI_MODEL) if self.provider == "openai" else os.environ.get("ANTHROPIC_MODEL", MODEL)
         self.client, self.model, self.max_cost, self.workers = client, model, max_cost, workers
+        self.price = OPENAI_PRICE if self.provider == "openai" else PRICE
         self.spent, self.lock = 0.0, threading.Lock()
+
+    def complete(self, data, n):
+        prompt = f"{PROMPT} There are {n} cells."
+        if self.provider == "anthropic":
+            r = self.client.beta.messages.create(
+                model=self.model, max_tokens=16000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+                output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
+                messages=[{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+                                                       {"type": "text", "text": prompt}]}])
+            refused, text = r.stop_reason == "refusal", "" if r.stop_reason == "refusal" else next(b.text for b in r.content if b.type == "text")
+            return text, r.usage.input_tokens, r.usage.output_tokens, refused
+        r = self.client.chat.completions.create(
+            model=self.model, max_completion_tokens=16000,
+            response_format={"type": "json_schema", "json_schema": {"name": "cells", "strict": True, "schema": SCHEMA}},
+            messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
+                                                   {"type": "text", "text": prompt}]}])
+        msg, u = r.choices[0].message, r.usage
+        refused = r.choices[0].finish_reason == "content_filter" or bool(getattr(msg, "refusal", None))
+        inn = getattr(u, "prompt_tokens", None) or getattr(u, "input_tokens", 0) or 0
+        out = getattr(u, "completion_tokens", None) or getattr(u, "output_tokens", 0) or 0
+        return ("" if refused else (msg.content or "")), inn, out, refused
 
     def read(self, images):
         if self.spent > self.max_cost:
             raise RuntimeError(f"transcription stopped: ${self.spent:.2f} spent, cap ${self.max_cost:.2f}")
-        data = base64.standard_b64encode(sheet(images)).decode()
-        r = self.client.beta.messages.create(
-            model=self.model, max_tokens=16000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
-                                                   {"type": "text", "text": f"{PROMPT} There are {len(images)} cells."}]}])
+        text, inn, out, refused = self.complete(base64.standard_b64encode(sheet(images)).decode(), len(images))
         with self.lock:
-            self.spent += r.usage.input_tokens / 1e6 * PRICE[0] + r.usage.output_tokens / 1e6 * PRICE[1]
-        if r.stop_reason == "refusal":
+            self.spent += inn / 1e6 * self.price[0] + out / 1e6 * self.price[1]
+        if refused:
             return [("", 0)] * len(images)
-        text = next(b.text for b in r.content if b.type == "text")
         cells = {c["n"]: (c["text"].strip(), int(c["legibility"])) for c in json.loads(text)["cells"]}
         return [cells.get(k + 1, ("", 0)) for k in range(len(images))]
 

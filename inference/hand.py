@@ -16,7 +16,7 @@ from scipy import ndimage
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 import pen as mini
 import pengpt as P
-from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, load_env, pick, shrink, standardize, trace_round, variants
+from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, llm_provider, load_env, pick, shrink, standardize, trace_round, unrule, variants
 
 
 def load_photo(path, side=2000):
@@ -44,12 +44,14 @@ def load_photo(path, side=2000):
     return (ImageOps.invert(img) if np.median(img) < 100 else img), plain
 
 
-def find_words(img, most=16):
+def find_words(img, most=16, debug=False):
     norm = flatten(img)
-    mask = ink_mask(norm)
+    raw = ink_mask(norm)
+    mask = unrule(raw)
     lab, n = ndimage.label(mask, structure=np.ones((3, 3)))
+    info = {"ink_px": int(raw.sum()), "ruled_px": int(raw.sum() - mask.sum()), "components": int(n), "rejected": {"edge": 0, "height": 0, "width": 0}}
     if n < 3:
-        return [], 0
+        return ([], 0, info) if debug else ([], 0)
     area = ndimage.sum(mask, lab, np.arange(1, n + 1))
     h = np.median([b[0].stop - b[0].start for b, a in zip(ndimage.find_objects(lab), area) if a >= np.median(area)])
     edges = np.diff(np.pad(ndimage.binary_dilation(mask, structure=np.ones((int(0.6 * h), 1))), ((0, 0), (1, 1))).astype(np.int8), axis=1)
@@ -60,21 +62,30 @@ def find_words(img, most=16):
         near = np.abs(gaps - lo) < np.abs(gaps - hi)
         lo, hi = gaps[near].mean(), gaps[~near].mean()
     gap = np.clip(np.exp((lo + hi) / 2), 0.3 * h, 1.5 * h) if hi > lo else 0.5 * h
-    blob, _ = ndimage.label(ndimage.binary_dilation(mask, structure=np.ones((max(1, int(0.12 * h)), max(3, int(gap))))))
-    crops, pad = [], int(0.3 * h)
+    blob, n_blobs = ndimage.label(ndimage.binary_dilation(mask, structure=np.ones((max(1, int(0.12 * h)), max(3, int(gap))))))
+    crops, pad, rejected = [], int(0.3 * h), info["rejected"]
     for k, b in enumerate(ndimage.find_objects(blob), 1):
         ys, xs = np.nonzero((blob[b] == k) & mask[b])
         y0, y1, x0, x1 = b[0].start + ys.min(), b[0].start + ys.max() + 1, b[1].start + xs.min(), b[1].start + xs.max() + 1
-        if min(y0, x0) <= 1 or y1 >= mask.shape[0] - 1 or x1 >= mask.shape[1] - 1 or not 0.5 * h <= y1 - y0 <= 3.2 * h or x1 - x0 < 1.5 * h:
+        if min(y0, x0) <= 1 or y1 >= mask.shape[0] - 1 or x1 >= mask.shape[1] - 1:
+            rejected["edge"] += 1
+            continue
+        if not 0.5 * h <= y1 - y0 <= 3.2 * h:
+            rejected["height"] += 1
+            continue
+        if x1 - x0 < 1.5 * h:
+            rejected["width"] += 1
             continue
         box = slice(max(0, y0 - pad), y1 + pad), slice(max(0, x0 - pad), x1 + pad)
         own = ndimage.binary_dilation((blob[box] == k) & mask[box], iterations=2)
         crops.append(Image.fromarray((np.where(own, norm[box], 1.0) * 255).astype(np.uint8)))
         crops[-1].info["row"] = (y0 + y1) / 2
-    return sorted(crops, key=lambda c: -c.width)[:most], h
+    crops = sorted(crops, key=lambda c: -c.width)[:most]
+    info.update({"h": float(h), "gap": float(gap), "blobs": int(n_blobs), "words": len(crops)})
+    return (crops, h, info) if debug else (crops, h)
 
 
-def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6):
+def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6, debug=False):
     preps = []
     for crop in crops:
         img, scale = shrink(crop.convert("RGB"))
@@ -83,6 +94,8 @@ def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6):
         reads = ex.submit(Transcriber(max_cost=0.5), crops)
         found = trace_round(tracer, preps, [("mono", PLAIN), ("raw", PLAIN)], 64)
         reads = reads.result()
+    if debug:
+        print(f"transcription: {[(t, leg) for t, leg in reads]}")
     good = [i for i, (t, leg) in enumerate(reads) if leg >= min_legibility and 2 <= len(t) <= 12 and t.isascii() and " " not in t and any(c.islower() for c in t)]
     for i in good:
         preps[i]["row"]["text"] = reads[i][0]
@@ -93,6 +106,8 @@ def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6):
         for i, cands in zip(again, trace_round(tracer, [preps[i] for i in again], [("clean", TEXT), ("mono", TEXT)], 64)):
             best[i] = judge(i, cands, best[i])
     passed = sorted((i for i in good if best[i].get("key", (False,))[0]), key=lambda i: -best[i]["key"][1])[:n]
+    if debug:
+        print(f"trace filter: {len(good)} clear reads, {len(passed)} passed stroke QC of {len(crops)} crops")
     words = [{"text": reads[i][0], "strokes": [np.asarray(s, float) / preps[i]["scale"] for s in best[i]["strokes"]], "image": crops[i]} for i in passed]
     rows = standardize([{**w, "frame": "me", "writer": "me", "style": "me", "source": "photo", "license": "", "baseline": None} for w in words]) if words else []
     for w, r in zip(words, rows):
@@ -191,23 +206,30 @@ def main():
     p.add_argument("--top_k", type=int, default=5, help="sample among the k likeliest pen moves, which keeps the spelling")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="hand")
+    p.add_argument("--provider", default=None, help="anthropic or openai (default: ANTHROPIC_API_KEY, else OPENAI_API_KEY; or PENGPT_LLM_PROVIDER)")
+    p.add_argument("--llm-model", default=None, help="vision model (or OPENAI_MODEL / ANTHROPIC_MODEL)")
+    p.add_argument("--debug", action="store_true", help="print which stage drops words (boxing / transcription / tracing)")
     args = p.parse_args()
     t = [time.time()]
     lap = lambda: (t.append(time.time()), t[-1] - t[-2])[1]
     load_env()
-    for ok, fix in [(os.path.exists(args.photo), f"no file at {args.photo}"),
-                    (os.environ.get("ANTHROPIC_API_KEY"), "set ANTHROPIC_API_KEY (or put it in .env): Claude reads the words")]:
-        if not ok:
-            raise SystemExit(fix)
+    if not os.path.exists(args.photo):
+        raise SystemExit(f"no file at {args.photo}")
+    provider = llm_provider(args.provider)
+    if args.llm_model:
+        os.environ["OPENAI_MODEL" if provider == "openai" else "ANTHROPIC_MODEL"] = args.llm_model
     for f in ("weights.npz", "spm.model"):
         mini.fetch(f"{args.tracer}/{f}", f"inksight-{f}")
     lap()
     photo, plain = load_photo(args.photo)
     print(f"photo loaded as {photo.width} x {photo.height} grayscale in {lap():.2f}s")
-    crops, h = find_words(photo)
+    crops, h, box_info = find_words(photo, debug=True)
+    if args.debug:
+        print(f"word boxing: {box_info}")
     if len(crops) < 3:
-        raise SystemExit(f"found {len(crops)} words in the photo, need at least 3: photograph a few lines of dark handwriting on plain paper, with the whole words in frame")
-    words, read = trace_words(InkSight(args.tracer), crops, h)
+        raise SystemExit(f"found {len(crops)} words in the photo, need at least 3: photograph a few lines of dark handwriting on plain paper, "
+                         f"with the whole words in frame (boxing: {box_info}; re-run with --debug)")
+    words, read = trace_words(InkSight(args.tracer), crops, h, debug=args.debug)
     print(f"{len(crops)} words boxed, {read} read clearly, {len(words)} traced cleanly in {lap():.1f}s: {' '.join(w['text'] for w in words)}")
     if read < 3:
         raise SystemExit(f"only {read} of {len(crops)} boxed words could be read: is the photo sideways, upside down or out of focus?")

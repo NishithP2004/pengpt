@@ -125,6 +125,46 @@ def test_find_words_boxes_each_word_and_skips_ink_cut_by_the_edge():
     assert len(crops) == 3 and all(150 < c.width < 260 for c in crops)
 
 
+def test_find_words_strips_notebook_rulings_that_used_to_hide_every_word(monkeypatch):
+    from inference.tracing import unrule
+    img = Image.new("RGB", (900, 300), "white")
+    d = ImageDraw.Draw(img)
+    for y in range(40, 280, 30):
+        d.line([10, y, 890, y], fill=(180, 180, 200), width=2)
+    for x0 in (60, 330, 640):
+        for k in range(4):
+            d.ellipse([x0 + 45 * k, 120, x0 + 45 * k + 34, 160], outline="black", width=4)
+    monkeypatch.setattr(hand, "unrule", lambda m: m)
+    assert hand.find_words(img)[0] == []
+    monkeypatch.setattr(hand, "unrule", unrule)
+    crops, h = hand.find_words(img)
+    assert len(crops) == 3 and h > 10
+
+
+def test_lined_hand_photo_boxes_words_and_openai_transcriber_reads_them():
+    import json
+    from inference.tracing import Transcriber
+
+    photo, _ = hand.load_photo("tests/fixtures/lined_hand.jpg")
+    crops, h, info = hand.find_words(photo, debug=True)
+    assert len(crops) >= 8 and info["ruled_px"] > 0 and info["words"] == len(crops)
+
+    body = json.dumps({"cells": [{"n": i + 1, "text": f"word{i}", "legibility": 9} for i in range(len(crops))]})
+
+    class FakeOpenAI:
+        def __init__(self):
+            self.chat = type("C", (), {"completions": type("P", (), {"create": self.create})()})()
+
+        def create(self, **kwargs):
+            msg = type("M", (), {"content": body, "refusal": None})()
+            choice = type("Ch", (), {"finish_reason": "stop", "message": msg})()
+            usage = type("U", (), {"prompt_tokens": 100, "completion_tokens": 50})()
+            return type("R", (), {"choices": [choice], "usage": usage})()
+
+    reads = Transcriber(client=FakeOpenAI(), provider="openai", model="gpt-4o")(crops)
+    assert reads == [(f"word{i}", 9) for i in range(len(crops))]
+
+
 def test_fit_style_lowers_the_loss_and_the_pen_writes_with_the_vector(tmp_path):
     torch.manual_seed(0)
     merges = [(0, 0, 10), (10, 6, 11)]
